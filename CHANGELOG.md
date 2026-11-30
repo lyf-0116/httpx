@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+* `DigestAuth` now binds cached challenges to the origin that issued them, so preemptive `Authorization` headers are no longer sent to other origins. Cached challenges are invalidated on cross-origin redirects, and the digest nonce count is tracked per-nonce.
+
 ## 0.29.0 (26 November, 2026)
 
 * Minimum supported Python version is now 3.10

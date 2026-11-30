@@ -10,6 +10,7 @@ from urllib.request import parse_http_list
 
 from ._exceptions import ProtocolError
 from ._models import Cookies, Request, Response
+from ._urls import URL
 from ._utils import to_bytes, to_str, unquote
 
 if typing.TYPE_CHECKING:  # pragma: no cover
@@ -17,6 +18,24 @@ if typing.TYPE_CHECKING:  # pragma: no cover
 
 
 __all__ = ["Auth", "BasicAuth", "DigestAuth", "FunctionAuth", "NetRCAuth"]
+
+
+def _url_origin(url: URL) -> tuple[str, str, int | None]:
+    """
+    Return a tuple identifying the origin of the given URL,
+    with default ports filled in.
+    """
+    if url.port is not None:
+        port: int | None = url.port
+    else:
+        port = {"http": 80, "https": 443}.get(url.scheme)
+    return (url.scheme, url.host, port)
+
+
+def _response_request(response: Response, default: Request) -> Request:
+    # Responses that were not sent by a client, such as when an auth
+    # flow is being driven manually, may not have an associated request.
+    return response.request if response._request is not None else default
 
 
 class Auth:
@@ -188,15 +207,25 @@ class DigestAuth(Auth):
         self._username = to_bytes(username)
         self._password = to_bytes(password)
         self._last_challenge: _DigestAuthChallenge | None = None
-        self._nonce_count = 1
+        # The nonce count is tracked per-nonce, so that it remains
+        # monotonic for each server nonce, and so that concurrent
+        # requests using different nonces don't share a single counter.
+        self._nonce_count: dict[bytes, int] = {}
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        if self._last_challenge:
+        if self._last_challenge is not None and self._last_challenge.origin == (
+            _url_origin(request.url)
+        ):
+            # Only preemptively send an 'Authorization' header to the origin
+            # that issued the challenge. Sending it to any other origin
+            # would leak the credentials.
             request.headers["Authorization"] = self._build_auth_header(
                 request, self._last_challenge
             )
 
         response = yield request
+
+        self._reset_challenge_if_cross_origin_redirect(request, response)
 
         if response.status_code != 401 or "www-authenticate" not in response.headers:
             # If the response is not a 401 then we don't
@@ -212,14 +241,31 @@ class DigestAuth(Auth):
             return
 
         self._last_challenge = self._parse_challenge(request, response, auth_header)
-        self._nonce_count = 1
+        self._nonce_count = {self._last_challenge.nonce: 1}
+
+        if self._last_challenge.origin != _url_origin(request.url):
+            # The 401 response was issued by a different origin than the one
+            # this request is being sent to, for example after a cross-origin
+            # redirect. Don't send its challenge to this origin.
+            return
 
         request.headers["Authorization"] = self._build_auth_header(
             request, self._last_challenge
         )
         if response.cookies:
             Cookies(response.cookies).set_cookie_header(request=request)
-        yield request
+
+        response = yield request
+        self._reset_challenge_if_cross_origin_redirect(request, response)
+
+    def _reset_challenge_if_cross_origin_redirect(
+        self, request: Request, response: Response
+    ) -> None:
+        # If the client redirected the request to a different origin, then
+        # any cached challenge from the previous origin is invalidated.
+        if _response_request(response, request).extensions.get("cross_origin_redirect"):
+            self._last_challenge = None
+            self._nonce_count = {}
 
     def _parse_challenge(
         self, request: Request, response: Response, auth_header: str
@@ -246,7 +292,12 @@ class DigestAuth(Auth):
             opaque = header_dict["opaque"].encode() if "opaque" in header_dict else None
             qop = header_dict["qop"].encode() if "qop" in header_dict else None
             return _DigestAuthChallenge(
-                realm=realm, nonce=nonce, algorithm=algorithm, opaque=opaque, qop=qop
+                realm=realm,
+                nonce=nonce,
+                algorithm=algorithm,
+                opaque=opaque,
+                qop=qop,
+                origin=_url_origin(_response_request(response, request).url),
             )
         except KeyError as exc:
             message = "Malformed Digest WWW-Authenticate header"
@@ -267,9 +318,10 @@ class DigestAuth(Auth):
         # TODO: implement auth-int
         HA2 = digest(A2)
 
-        nc_value = b"%08x" % self._nonce_count
-        cnonce = self._get_client_nonce(self._nonce_count, challenge.nonce)
-        self._nonce_count += 1
+        nonce_count = self._nonce_count.setdefault(challenge.nonce, 1)
+        nc_value = b"%08x" % nonce_count
+        cnonce = self._get_client_nonce(nonce_count, challenge.nonce)
+        self._nonce_count[challenge.nonce] = nonce_count + 1
 
         HA1 = digest(A1)
         if challenge.algorithm.lower().endswith("-sess"):
@@ -346,3 +398,6 @@ class _DigestAuthChallenge(typing.NamedTuple):
     algorithm: str
     opaque: bytes | None
     qop: bytes | None
+    # The origin that issued the challenge. Digest credentials must only
+    # be sent to this origin.
+    origin: tuple[str, str, int | None]

@@ -482,13 +482,22 @@ class BaseClient:
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
         cookies = Cookies(self.cookies)
+        extensions = dict(request.extensions)
+        if not _same_origin(url, request.url) and not _is_https_redirect(
+            request.url, url
+        ):
+            # Let auth flows know that the request has been redirected to a
+            # different origin, so that any cached credentials, such as
+            # digest auth challenges, are invalidated rather than being
+            # sent to another origin.
+            extensions["cross_origin_redirect"] = True
         return Request(
             method=method,
             url=url,
             headers=headers,
             cookies=cookies,
             stream=stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
 
     def _redirect_method(self, request: Request, response: Response) -> str:
