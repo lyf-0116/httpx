@@ -6,6 +6,7 @@ import re
 import typing
 from urllib.request import getproxies
 
+from ._exceptions import InvalidURL
 from ._types import PrimitiveData
 
 if typing.TYPE_CHECKING:  # pragma: no cover
@@ -65,13 +66,42 @@ def get_environment_proxies() -> dict[str, str | None]:
             if "://" in hostname:
                 mounts[hostname] = None
             elif is_ipv4_hostname(hostname):
+                # Covers both bare IPv4 addresses and IPv4 CIDR ranges such as
+                # "192.168.0.0/16" or "10.0.0.0/8". The CIDR prefix is kept in
+                # the URL path so that `URLPattern` can match it as a network.
                 mounts[f"all://{hostname}"] = None
             elif is_ipv6_hostname(hostname):
-                mounts[f"all://[{hostname}]"] = None
+                if "/" in hostname:
+                    addr, _, subnet = hostname.partition("/")
+                    mounts[f"all://[{addr}]/{subnet}"] = None
+                else:
+                    mounts[f"all://[{hostname}]"] = None
             elif hostname.lower() == "localhost":
                 mounts[f"all://{hostname}"] = None
+            elif hostname.startswith("["):
+                # Bracketed IPv6 entries, optionally with a port or CIDR prefix,
+                # e.g. "[::1]", "[::1]:8080" or "[fe80::]/64".
+                mounts[f"all://{hostname}"] = None
+            elif hostname.startswith("*.") and "/" not in hostname:
+                # NO_PROXY=*.google.com is treated like ".google.com": it
+                # matches subdomains such as "www.google.com" but not the apex
+                # domain "google.com".
+                mounts[f"all://{hostname}"] = None
             else:
-                mounts[f"all://*{hostname}"] = None
+                if "/" not in hostname:
+                    # Bare suffixes (e.g. "google.com" or ".google.com") are
+                    # matched with an optional leading label, so they cover
+                    # both the domain itself and its subdomains.
+                    mounts[f"all://*{hostname}"] = None
+
+    # Ignore entries that cannot be represented as proxy URL patterns. Like
+    # curl and Go, unparseable NO_PROXY entries are skipped instead of
+    # breaking client construction.
+    for pattern in list(mounts):
+        try:
+            URLPattern(pattern)
+        except InvalidURL:
+            del mounts[pattern]
 
     return mounts
 
@@ -170,12 +200,35 @@ class URLPattern:
             )
 
         url = URL(pattern)
+        self.network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+        prefix = url.path.removeprefix("/")
+        if prefix and (is_ipv4_hostname(url.host) or is_ipv6_hostname(url.host)):
+            # A CIDR-style host, e.g. "all://192.168.0.0/16" or
+            # "all://[::1]/64". The prefix is carried in the URL path because
+            # "/" is the path separator.
+            host = f"[{url.host}]" if ":" in url.host else url.host
+            if (
+                "@" in pattern
+                or "%" in pattern
+                or not prefix.isdigit()
+                or not pattern.endswith(f"{host}/{prefix}")
+            ):
+                raise InvalidURL(f"Invalid network in {pattern!r}")
+            try:
+                self.network = ipaddress.ip_network(
+                    f"{url.host}/{prefix}", strict=False
+                )
+            except ValueError as exc:
+                raise InvalidURL(f"Invalid network in {pattern!r}") from exc
+
         self.pattern = pattern
         self.scheme = "" if url.scheme == "all" else url.scheme
         self.host = "" if url.host == "*" else url.host
         self.port = url.port
-        if not url.host or url.host == "*":
+        if self.network is not None:
             self.host_regex: typing.Pattern[str] | None = None
+        elif not url.host or url.host == "*":
+            self.host_regex = None
         elif url.host.startswith("*."):
             # *.example.com should match "www.example.com", but not "example.com"
             domain = re.escape(url.host[2:])
@@ -192,7 +245,14 @@ class URLPattern:
     def matches(self, other: URL) -> bool:
         if self.scheme and self.scheme != other.scheme:
             return False
-        if (
+        if self.network is not None:
+            try:
+                other_address = ipaddress.ip_address(other.host)
+            except ValueError:
+                return False
+            if other_address not in self.network:
+                return False
+        elif (
             self.host
             and self.host_regex is not None
             and not self.host_regex.match(other.host)
@@ -203,18 +263,29 @@ class URLPattern:
         return True
 
     @property
-    def priority(self) -> tuple[int, int, int]:
+    def priority(self) -> tuple[int, int, int, int, int]:
         """
         The priority allows URLPattern instances to be sortable, so that
         we can match from most specific to least specific.
         """
         # URLs with a port should take priority over URLs without a port.
         port_priority = 0 if self.port is not None else 1
-        # Longer hostnames should match first.
-        host_priority = -len(self.host)
+        # Exact hosts match first, then networks, then patterns without a host.
+        host_kind_priority = 1 if self.network is not None else 0 if self.host else 2
+        # Smaller networks match first. Address count, not prefix length, so
+        # IPv4 and IPv6 networks compare fairly.
+        network_priority = self.network.num_addresses if self.network is not None else 0
+        # Longer hostnames should match first. Networks are ordered by size.
+        host_priority = -len(self.host) if self.network is None else 0
         # Longer schemes should match first.
         scheme_priority = -len(self.scheme)
-        return (port_priority, host_priority, scheme_priority)
+        return (
+            port_priority,
+            host_kind_priority,
+            network_priority,
+            host_priority,
+            scheme_priority,
+        )
 
     def __hash__(self) -> int:
         return hash(self.pattern)
