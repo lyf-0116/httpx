@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+* `httpx.Timeout` now accepts an optional `total` deadline bounding the whole
+  buffered request (connection acquisition, sending, headers and reading the
+  full body). Buffered requests that exceed it raise `TotalTimeout`, close the
+  upstream socket and release the connection back to the pool, while streaming
+  requests remain exempt so long-lived responses are unaffected.
+
 ## 0.29.0 (26 November, 2026)
 
 * Minimum supported Python version is now 3.10

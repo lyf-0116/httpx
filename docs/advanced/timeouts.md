@@ -69,3 +69,36 @@ client = httpx.Client(timeout=timeout)
 
 response = client.get('http://example.com/')
 ```
+
+## Total request timeout
+
+The four timeouts above each bound a single operation. On their own they do not
+bound the overall duration of a request: an upstream that keeps sending a byte
+every so often never trips the per-read timeout, even though the response may
+take arbitrarily long.
+
+Use the optional `total` timeout to cap the wall-clock duration of a complete
+buffered request, from sending the request through reading the full response,
+including connection acquisition, redirects and authentication:
+
+```python
+# 5s per-operation timeouts, with an overall 30s deadline for the whole request.
+timeout = httpx.Timeout(5.0, total=30.0)
+client = httpx.Client(timeout=timeout)
+
+response = client.get('http://example.com/')
+```
+
+When the total deadline is reached the request is terminated with a
+`TotalTimeout` exception, the upstream socket is closed, and the connection is
+released back to the pool.
+
+The total timeout only applies to buffered requests such as `client.get()`.
+Streaming requests made with `client.stream()` are exempt, so a long-lived
+response that keeps producing data can still be consumed for as long as needed:
+
+```python
+with client.stream("GET", "https://example.com/stream") as response:
+    for chunk in response.iter_bytes():
+        ...  # Not bounded by the `total` timeout.
+```

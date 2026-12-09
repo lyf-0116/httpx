@@ -3,11 +3,15 @@ from __future__ import annotations
 import datetime
 import enum
 import logging
+import socket
+import threading
 import time
 import typing
 import warnings
 from contextlib import asynccontextmanager, contextmanager
 from types import TracebackType
+
+import anyio
 
 from .__version__ import __version__
 from ._auth import Auth, BasicAuth, FunctionAuth
@@ -21,9 +25,16 @@ from ._config import (
 )
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
+    ConnectError,
     InvalidURL,
+    PoolTimeout,
+    ReadError,
+    ReadTimeout,
     RemoteProtocolError,
     TooManyRedirects,
+    TotalTimeout,
+    WriteError,
+    WriteTimeout,
     request_context,
 )
 from ._models import Cookies, Headers, Request, Response
@@ -136,6 +147,124 @@ class ClientState(enum.Enum):
     CLOSED = 3
 
 
+def _total_deadline(request: Request, start: float) -> float | None:
+    timeouts = request.extensions.get("timeout", {})
+    total = timeouts.get("total", None)
+    if not isinstance(total, (int, float)):
+        return None
+    return start + total
+
+
+@asynccontextmanager
+async def _total_timeout_scope(request: Request) -> typing.AsyncIterator[None]:
+    timeouts = request.extensions.get("timeout", {})
+    total = timeouts.get("total", None)
+    if total is None:
+        yield
+        return
+    try:
+        with anyio.fail_after(total):
+            yield
+    except TimeoutError as exc:
+        raise TotalTimeout("Timed out on the total request deadline") from exc
+
+
+class SyncTotalTimeout:
+    """
+    Enforces an overall deadline across a fully buffered sync request.
+
+    A blocking socket operation cannot be interrupted from the calling
+    thread, so a single watchdog thread closes whatever underlying socket is
+    active once the deadline expires. The active network stream is swapped in
+    as the request moves across connections (for example on redirects).
+    Streaming requests are not guarded, so long-lived streams are unaffected.
+    """
+
+    def __init__(self, deadline: float, pool: typing.Any = None) -> None:
+        self._deadline = deadline
+        self._pool = pool
+        self._network_stream: typing.Any = None
+        self._timed_out = False
+        self._timer = threading.Timer(
+            max(0.0, deadline - time.perf_counter()), self._on_timeout
+        )
+        self._timer.daemon = True
+
+    def start(self) -> None:
+        if time.perf_counter() >= self._deadline:
+            self._on_timeout()
+            raise TotalTimeout("Timed out on the total request deadline")
+        self._timer.start()
+
+    def bind(self, network_stream: typing.Any) -> None:
+        self._network_stream = network_stream
+
+    def _active_network_streams(self) -> typing.Iterable[typing.Any]:
+        if self._network_stream is not None:
+            yield self._network_stream
+        pool = self._pool
+        if pool is None:
+            return
+        for connection in getattr(pool, "_connections", []):
+            inner = getattr(connection, "_connection", None)
+            stream = getattr(inner, "_network_stream", None)
+            if stream is not None:
+                yield stream
+
+    @staticmethod
+    def _shutdown_stream(network_stream: typing.Any) -> None:
+        sock = network_stream.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        network_stream.close()
+
+    def _on_timeout(self) -> None:
+        self._timed_out = True
+        for network_stream in self._active_network_streams():
+            try:
+                self._shutdown_stream(network_stream)
+            except Exception:
+                pass
+
+    def check(self) -> None:
+        if self._timed_out or time.perf_counter() >= self._deadline:
+            raise TotalTimeout("Timed out on the total request deadline")
+
+    def close(self) -> None:
+        self._timer.cancel()
+
+
+class TotalTimeoutSyncStream(SyncByteStream):
+    """
+    Byte stream wrapper that raises `TotalTimeout` once the shared watchdog
+    has fired, while ensuring the underlying connection is released on close.
+    """
+
+    def __init__(
+        self,
+        stream: SyncByteStream,
+        guard: SyncTotalTimeout,
+    ) -> None:
+        self._stream = stream
+        self._guard = guard
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+        try:
+            for chunk in self._stream:
+                self._guard.check()
+                yield chunk
+        except Exception as exc:
+            if self._guard._timed_out:
+                raise TotalTimeout(str(exc)) from exc
+            raise
+
+    def close(self) -> None:
+        self._stream.close()
+
+
 class BoundSyncStream(SyncByteStream):
     """
     A byte stream that is bound to a given response instance, and that
@@ -219,6 +348,15 @@ class BaseClient:
         self._trust_env = trust_env
         self._default_encoding = default_encoding
         self._state = ClientState.UNOPENED
+        self._total_timeout_state = threading.local()
+
+    @property
+    def _total_timeout_guard(self) -> SyncTotalTimeout | None:
+        return getattr(self._total_timeout_state, "guard", None)
+
+    @_total_timeout_guard.setter
+    def _total_timeout_guard(self, value: SyncTotalTimeout | None) -> None:
+        self._total_timeout_state.guard = value
 
     @property
     def is_closed(self) -> bool:
@@ -911,21 +1049,102 @@ class Client(BaseClient):
 
         auth = self._build_request_auth(request, auth)
 
-        response = self._send_handling_auth(
-            request,
-            auth=auth,
-            follow_redirects=follow_redirects,
-            history=[],
-        )
-        try:
-            if not stream:
+        if stream:
+            return self._send_handling_auth(
+                request,
+                auth=auth,
+                follow_redirects=follow_redirects,
+                history=[],
+            )
+
+        start = time.perf_counter()
+        deadline = _total_deadline(request, start)
+        if deadline is None:
+            response = self._send_handling_auth(
+                request,
+                auth=auth,
+                follow_redirects=follow_redirects,
+                history=[],
+            )
+            try:
                 response.read()
+                return response
+            except BaseException as exc:
+                response.close()
+                raise exc
 
-            return response
+        guard = SyncTotalTimeout(
+            deadline,
+            pool=getattr(self._transport_for_url(request.url), "_pool", None),
+        )
+        previous_guard = getattr(self, "_total_timeout_guard", None)
+        self._total_timeout_guard = guard
+        original_timeouts = request.extensions["timeout"]
+        guard.start()
+        try:
+            try:
+                # Clamp the pool-acquisition wait to the remaining total
+                # deadline, so a request stuck waiting for a connection is
+                # still bounded even though it holds no socket yet.
+                request.extensions = dict(
+                    request.extensions,
+                    timeout=self._timeouts_with_pool_deadline(
+                        original_timeouts, deadline
+                    ),
+                )
+                response = self._send_handling_auth(
+                    request,
+                    auth=auth,
+                    follow_redirects=follow_redirects,
+                    history=[],
+                )
+                try:
+                    assert isinstance(response.stream, SyncByteStream)
+                    response.stream = TotalTimeoutSyncStream(
+                        stream=response.stream,
+                        guard=guard,
+                    )
+                    response.read()
+                    guard.check()
+                    return response
+                except BaseException as exc:
+                    response.close()
+                    raise exc
+            except PoolTimeout as exc:
+                if guard._timed_out or time.perf_counter() >= deadline:
+                    raise TotalTimeout(
+                        "Timed out on the total request deadline"
+                    ) from exc
+                raise
+            except (
+                ConnectError,
+                ReadError,
+                ReadTimeout,
+                RemoteProtocolError,
+                WriteError,
+                WriteTimeout,
+            ) as exc:
+                if guard._timed_out:
+                    raise TotalTimeout(
+                        "Timed out on the total request deadline"
+                    ) from exc
+                raise
+        finally:
+            request.extensions = dict(request.extensions, timeout=original_timeouts)
+            self._total_timeout_guard = previous_guard
+            guard.close()
 
-        except BaseException as exc:
-            response.close()
-            raise exc
+    @staticmethod
+    def _timeouts_with_pool_deadline(
+        timeouts: dict[str, float | None], deadline: float
+    ) -> dict[str, float | None]:
+        remaining = max(0.0, deadline - time.perf_counter())
+        pool_timeout = timeouts.get("pool", None)
+        if pool_timeout is None:
+            effective_pool = remaining
+        else:
+            effective_pool = min(pool_timeout, remaining)
+        return dict(timeouts, pool=effective_pool)
 
     def _send_handling_auth(
         self,
@@ -1014,6 +1233,10 @@ class Client(BaseClient):
             response = transport.handle_request(request)
 
         assert isinstance(response.stream, SyncByteStream)
+
+        guard = getattr(self, "_total_timeout_guard", None)
+        if guard is not None:
+            guard.bind(response.extensions.get("network_stream"))
 
         response.request = request
         response.stream = BoundSyncStream(
@@ -1626,21 +1849,28 @@ class AsyncClient(BaseClient):
 
         auth = self._build_request_auth(request, auth)
 
-        response = await self._send_handling_auth(
-            request,
-            auth=auth,
-            follow_redirects=follow_redirects,
-            history=[],
-        )
-        try:
-            if not stream:
-                await response.aread()
-
+        if stream:
+            response = await self._send_handling_auth(
+                request,
+                auth=auth,
+                follow_redirects=follow_redirects,
+                history=[],
+            )
             return response
 
-        except BaseException as exc:
-            await response.aclose()
-            raise exc
+        async with _total_timeout_scope(request):
+            response = await self._send_handling_auth(
+                request,
+                auth=auth,
+                follow_redirects=follow_redirects,
+                history=[],
+            )
+            try:
+                await response.aread()
+                return response
+            except BaseException as exc:
+                await response.aclose()
+                raise exc
 
     async def _send_handling_auth(
         self,
